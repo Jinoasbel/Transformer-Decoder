@@ -1,4 +1,14 @@
-# Transformer Decoder
+<h1 align="center">Transformer Decoder</h1>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/C%2B%2B-17-blue?logo=cplusplus">
+  <img src="https://img.shields.io/badge/LibTorch-PyTorch%20C%2B%2B-ee4c2c?logo=pytorch">
+  <img src="https://img.shields.io/badge/CMake-3.20%2B-064F8C?logo=cmake">
+  <img src="https://img.shields.io/badge/CUDA-Supported-76B900?logo=nvidia">
+  <img src="https://img.shields.io/badge/Windows-Supported-0078D4?logo=windows">
+  <img src="https://img.shields.io/badge/Linux-Supported-FCC624?logo=linux">
+  <img src="https://img.shields.io/badge/License-MIT-green">
+</p>
 
 A decoder-only (GPT-style) Transformer implemented in C++ using [LibTorch](https://pytorch.org/cppdocs/). The library provides the core components required to build, train, and run autoregressive language models without relying on Python at runtime.
 
