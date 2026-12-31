@@ -1,120 +1,58 @@
 #include <attention.h>
+#include <cmath>
+#include <limits>
 
-
-AttentionImpl :: AttentionImpl(const std::shared_ptr<TransformerConfig>& config){
-
-    
-    wq = register_module(
-        "wQ", 
-        torch::nn::Linear(config->wq_input_dim, config->wq_output_dim)
-    );
-    wk = register_module(
-        "wK",
-        torch::nn::Linear(config->wk_input_dim, config->wk_output_dim)
-    );
-    wv = register_module(
-        "wV",
-        torch::nn::Linear(config->wv_input_dim, config->wv_output_dim)
-    );
-
-    mode = config->is_training_enabled;
-    use_kv_cache = config->use_kv_cache;
-
-    DEBUG("ATTENTION INITIATED");
-
+AttentionImpl::AttentionImpl(const std::shared_ptr<TransformerConfig>& config)
+    : num_heads(config->num_heads), head_dim(config->embedding_dim / config->num_heads) {
+    const auto dim = config->embedding_dim;
+    wq = register_module("wq", torch::nn::Linear(dim, dim));
+    wk = register_module("wk", torch::nn::Linear(dim, dim));
+    wv = register_module("wv", torch::nn::Linear(dim, dim));
+    wo = register_module("wo", torch::nn::Linear(dim, dim));
+    dropout = register_module("dropout", torch::nn::Dropout(config->dropout));
 }
 
-// embedding : Tensor->shape [no_of_batch, batch_size, embedding_dim]
-// ie 
-// 2x 2x4
-// 4x2 so 2x4 x 4x2
-torch::Tensor AttentionImpl :: forward(const torch::Tensor& embeddings){
+torch::Tensor AttentionImpl::forward(const torch::Tensor& x, bool use_cache) {
+    TORCH_CHECK(x.dim() == 3, "attention input must be [batch, seq, embedding_dim]");
+    const int64_t batch = x.size(0), seq = x.size(1), dim = x.size(2);
 
+    // [batch, seq, dim] -> [batch, heads, seq, head_dim]
+    auto split = [&](const torch::Tensor& t) {
+        return t.view({batch, seq, num_heads, head_dim}).transpose(1, 2);
+    };
+    auto query = split(wq->forward(x));
+    auto key = split(wk->forward(x));
+    auto value = split(wv->forward(x));
 
-    TORCH_CHECK(embeddings.dim()==3, "Embedding dimension must be 3");
-    DEBUG("ATTENTION FORWARD PASS");
-    torch::Tensor scores;
-
-    // preserve shape
-    torch::Tensor query = wq->forward(embeddings);
-    DEBUG("QUERY");
-    DEBUG(query);
-    torch::Tensor key = wk->forward(embeddings);
-    DEBUG("KEY");
-    DEBUG(key);
-    torch::Tensor value = wv->forward(embeddings);
-    DEBUG("VALUE");    
-    DEBUG(value);
-
-    
-    // mode : inference or training, 0 for inference 1 for training
-    if(!mode){
-        DEBUG("INFERENCE");
-
-        if(use_kv_cache){
-
-            DEBUG("KV CACHE ENABLED");
-            if(!k_cache.defined()){
-                k_cache = key;
-                v_cache = value;
-            }
-            else {
-                k_cache = torch::cat({k_cache, key}, 1);
-                v_cache = torch::cat({v_cache, value}, 1);
-            }
-
-            DEBUG("NEW KV CACHE");
-            DEBUG(k_cache);
-            DEBUG(v_cache);
-
-            scores = torch::matmul(
-                query, k_cache.transpose(1 , 2)
-            ) / std::sqrt(embeddings.size(-1));
-
-            value = v_cache;
-
+    if (use_cache) {
+        if (k_cache.defined()) {
+            TORCH_CHECK(k_cache.size(0) == batch, "batch size changed: call reset_cache() first");
+            key = torch::cat({k_cache, key}, 2);
+            value = torch::cat({v_cache, value}, 2);
         }
-
-        else {    
-            DEBUG("KV CACHE DISABLED");
-            scores = torch::matmul(
-                query, key.transpose(1 , 2)
-            ) / std::sqrt(embeddings.size(-1));
-        }
-                
+        k_cache = key;
+        v_cache = value;
     }
-    else {
 
-        scores = torch::matmul(
-            query, key.transpose(1 , 2)
-        ) / std::sqrt(embeddings.size(-1));
+    const int64_t total = key.size(2);  // past + new
+    auto scores = torch::matmul(query, key.transpose(-2, -1)) /
+                  std::sqrt(static_cast<double>(head_dim));
 
-        DEBUG("TRAINING");
-        DEBUG("MASK");
-        torch::Tensor mask = torch::triu(
-            // creates a tensor and fills with the same value
-            // @args shape, value 
-            torch::full({scores.sizes()[1], scores.sizes()[2]}, -INFINITY),
-            1
-        );
-        DEBUG(mask);
-        // [
-        //     [0 inf inf]
-        //     [0  0  inf]
-        //     [0  0   0 ]
-        // ]   
-        DEBUG("SCORES + MASK");
-        scores = scores + mask;        
-    }
-    DEBUG("SCORES");
-    DEBUG(scores);
-    // dimension to convert the values to probablilities -1 -> last dimension
-    torch::Tensor attention = torch::softmax(scores, -1);
-    DEBUG("ATTENTION");
-    DEBUG(attention);
+    // causal mask: new token i sits at position (total - seq + i) and may not look further
+    auto future = torch::ones({seq, total}, torch::TensorOptions().dtype(torch::kBool).device(x.device()))
+                      .triu(total - seq + 1);
+    scores = scores.masked_fill(future, -std::numeric_limits<float>::infinity());
 
-    DEBUG("ATTENTION X VALUE");
-    // final attention output
-    DEBUG(torch::matmul(attention, value));
-    return torch::matmul(attention, value);
+    auto weights = dropout->forward(torch::softmax(scores, -1));
+    auto out = torch::matmul(weights, value).transpose(1, 2).contiguous().view({batch, seq, dim});
+    return wo->forward(out);
+}
+
+void AttentionImpl::reset_cache() {
+    k_cache = torch::Tensor();
+    v_cache = torch::Tensor();
+}
+
+int64_t AttentionImpl::cached_length() const {
+    return k_cache.defined() ? k_cache.size(2) : 0;
 }

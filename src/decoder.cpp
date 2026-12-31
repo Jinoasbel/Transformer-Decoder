@@ -1,56 +1,18 @@
 #include <decoder.h>
 
-
-DecoderImpl::DecoderImpl(const std::shared_ptr<TransformerConfig>& config){
-    
-    DEBUG("INIT DECODER");
-    attention_block = register_module(
-        "attention",
-        Attention(config)
-    );
-    DEBUG("ATTENTION INIT");
-    normalization_block = register_module(
-        "normalization1",
-        torch::nn::LayerNorm(
-            torch::nn::LayerNormOptions({config->embedding_dim})
-        )
-    );
-    DEBUG("NORMALIZATION INIT");
-    ffnn = register_module(
-        "ffnn",
-        FeedForwardNeuralNetwork(config)
-    );
-    DEBUG("FEED FORWARD NEURAL NETWORK INIT");
-
+DecoderImpl::DecoderImpl(const std::shared_ptr<TransformerConfig>& config) {
+    attention_block = register_module("attention", Attention(config));
+    ffnn = register_module("ffnn", FeedForwardNeuralNetwork(config));
+    norm1 = register_module("norm1", torch::nn::LayerNorm(torch::nn::LayerNormOptions({config->embedding_dim})));
+    norm2 = register_module("norm2", torch::nn::LayerNorm(torch::nn::LayerNormOptions({config->embedding_dim})));
+    dropout = register_module("dropout", torch::nn::Dropout(config->dropout));
 }
 
-// 1 x decoder
-// embedding block, positional encoding -> attention block -> residual add -> normalization -> feedforwardneuralnetwork -> residual add 
-torch::Tensor DecoderImpl::forward(const torch::Tensor& input_tensor){
-
-    DEBUG("DECODER FORWARD PASS");
-    DEBUG(input_tensor);
-
-    torch::Tensor attention_output = attention_block->forward(input_tensor);
-    DEBUG("ATTENTION OUT");
-    DEBUG(attention_output);
-
-    //residual add
-    torch::Tensor residual_add = torch::add(input_tensor, attention_output);
-    DEBUG("RESIDUAL ADD");
-    DEBUG(residual_add);
-
-    //layer normalization
-    torch::Tensor normalized_val = normalization_block(residual_add);
-    DEBUG("NORMALIZATION");
-    DEBUG(normalized_val);
-
-    //feed forward neural network
-    torch::Tensor ffnn_output = ffnn(normalized_val);
-    DEBUG("FEED FORWARD NEURAL NETWORK");
-    DEBUG(ffnn_output);
-    
-    //add residual
-    return torch::add(input_tensor, ffnn_output);
-
+torch::Tensor DecoderImpl::forward(const torch::Tensor& input_tensor, bool use_cache) {
+    auto x = input_tensor + dropout->forward(attention_block->forward(norm1->forward(input_tensor), use_cache));
+    return x + dropout->forward(ffnn->forward(norm2->forward(x)));
 }
+
+void DecoderImpl::reset_cache() { attention_block->reset_cache(); }
+
+int64_t DecoderImpl::cached_length() const { return attention_block->cached_length(); }

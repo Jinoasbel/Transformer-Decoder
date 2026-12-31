@@ -1,41 +1,25 @@
 #pragma once
-
+#include <memory>
 #include <torch/torch.h>
+#include <transformer_decoder_export.h>
 #include <transformerConfig.h>
 
-
-/**
- * @brief Attention Implementation of the transformer architecture, Initiates q k v(query key value) three linear layer weights are combined to improve performance, with a k v cache mechanism which works on inference and can be switched based on the needs
- */
-class AttentionImpl : public torch::nn::Module{
-
+// Masked (causal) multi-head self-attention with an optional KV cache.
+class TRANSFORMER_DECODER_EXPORT AttentionImpl : public torch::nn::Module {
 private:
-    torch::nn::Linear wq {nullptr};
-    torch::nn::Linear wk {nullptr};
-    torch::nn::Linear wv {nullptr};
-
-    torch::Tensor k_cache, v_cache;
-
-    bool mode, use_kv_cache;
+    torch::nn::Linear wq{nullptr}, wk{nullptr}, wv{nullptr}, wo{nullptr};
+    torch::nn::Dropout dropout{nullptr};
+    int64_t num_heads;
+    int64_t head_dim;
+    torch::Tensor k_cache, v_cache;  // [batch, heads, past, head_dim]
 
 public:
+    explicit AttentionImpl(const std::shared_ptr<TransformerConfig>& config);
 
-    /**
-     * @param ``shared_ptr<TransformerConfig> config ``
-     * @pre ``config->wq_input_dim, config->wq_output_dim, config->is_training_enabled, config->use_kv_cache``
-     */
-    AttentionImpl(const std::shared_ptr<TransformerConfig>& config); 
-    
+    // x: [batch, seq, embedding_dim]. With use_cache, x holds only the NEW tokens.
+    torch::Tensor forward(const torch::Tensor& x, bool use_cache = false);
 
-    /**
-     * @brief compute query key value with or without using kv cache 
-     * @pre requires embeddings to be positionally encoded
-     * @warning input embedding size must be 3
-     * @param ``torch::Tensor embedding``
-     * @returns ``attention x value``
-     * 
-     */
-    torch::Tensor forward(const torch::Tensor& embeddings);
-
+    void reset_cache();
+    int64_t cached_length() const;
 };
 TORCH_MODULE(Attention);

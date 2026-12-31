@@ -1,27 +1,26 @@
 #pragma once
-#include <transformerConfig.h>
 #include <memory>
 #include <torch/torch.h>
-#include <feedForwardNN.h>
+#include <transformer_decoder_export.h>
 #include <attention.h>
-#include <embedding.h>
+#include <feedForwardNN.h>
+#include <transformerConfig.h>
 
-
-/**
- * @brief Decoder implements ``Attention``, ``LayerNorm`` and ``feedForwardNN``. Passes input tesnor to attention block then performs residual add normalization and then over a feed forward nn and finally add the output.
- * @param ``torch::Tensor`` of dim 3
- * @returns ``torch::Tensor`` of dim 3
- * @test on 04-09-2026 and found the decoder block is working fine
- */
-class DecoderImpl : public torch::nn::Module {
+// Pre-norm decoder block:
+//   x = x + Attention(LayerNorm(x))
+//   x = x + FeedForward(LayerNorm(x))
+class TRANSFORMER_DECODER_EXPORT DecoderImpl : public torch::nn::Module {
 private:
-    Attention attention_block {nullptr};
-    torch::nn::LayerNorm normalization_block {nullptr};
-    FeedForwardNeuralNetwork ffnn {nullptr};
+    Attention attention_block{nullptr};
+    FeedForwardNeuralNetwork ffnn{nullptr};
+    torch::nn::LayerNorm norm1{nullptr}, norm2{nullptr};
+    torch::nn::Dropout dropout{nullptr};
 
 public:
-    DecoderImpl(const std::shared_ptr<TransformerConfig>& config);
+    explicit DecoderImpl(const std::shared_ptr<TransformerConfig>& config);
+    torch::Tensor forward(const torch::Tensor& input_tensor, bool use_cache = false);
 
-    torch::Tensor forward(const torch::Tensor& input_tensor);
+    void reset_cache();
+    int64_t cached_length() const;
 };
 TORCH_MODULE(Decoder);
