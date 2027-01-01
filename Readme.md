@@ -15,15 +15,14 @@ A decoder-only (GPT-style) Transformer implemented in C++ using [LibTorch](https
 ## Contents
 
 - [How the Model Works](#how-the-model-works)
+- [Performance](#performance)
 - [Requirements](#requirements)
 - [Building the Library](#building-the-library)
 - [Integrating Into Your Projects](#integrating-into-your-projects)
 - [Configuration](#configuration)
 - [Using the Library](#using-the-library)
-- [Performance](#performance)
-- [Testing](#testing)
 - [Troubleshooting](#troubleshooting)
-- [Limitations](#limitations)
+- [Testing](#testing)
 
 ## Features
 
@@ -53,6 +52,157 @@ token ids [batch, seq]
 ```
 
 Attention is multi-head and causal: position `t` can only see positions `0..t`.
+
+---
+
+## Performance
+
+There are two sets of measurements, taken on **different machines** against **different PyTorch models**. Compare numbers within a set, never across sets.
+
+PyTorch's Python API runs the same C++ kernels as LibTorch, so a well-matched comparison mostly shows which operations each model performs and what each call costs on top of them.
+
+*lower = better performance*
+
+| Compared against | Forward pass | Training step | Generation |
+|---|---|---|---|
+| PyTorch built-in transformer layers, no KV cache | This library 5% to 16% lower latency | This library 4% lower | This library 15% lower |
+| Hand-written PyTorch decoder with KV cache | PyTorch 7.5% lower | PyTorch 11% lower | C++ 5.9% lower by mean, tied by median |
+
+### This Library vs PyTorch's Built-in Transformer (No KV Cache)
+
+The PyTorch model is `nn.TransformerEncoder` with `norm_first=True`, GELU and a causal mask, which is PyTorch's built-in form of a decoder-only model. `nn.TransformerDecoder` adds cross-attention, so it would be a different architecture.
+
+Setup:
+
+- Linux, 1 CPU core, no GPU. LibTorch and PyTorch 2.16.0, loading the same `libtorch_cpu` binary.
+- Same weights in both models: 653,800 parameters each. With the same input, logits differ by at most 8.3e-07 and 16 greedy tokens are identical.
+- Vocabulary 1,000, dimension 128, 4 heads, 2 blocks, feed-forward 512, batch 8, dropout 0, 1 thread.
+- Three rounds, alternating which implementation ran first. 90 samples per forward and training figure, 30 per generation figure.
+
+<p align="center">
+
+<img src="docs/builtin_comparison.png">
+<img src="docs/builtin_scaling.png">
+
+</p>
+
+
+Median latency in ms, with the interquartile range in brackets:
+
+| Workload | This library (C++) | PyTorch built-in | This library's latency |
+|---|---|---|---|
+| Forward [8, 32] | 2.85 (2.82 to 2.88) | 3.19 (3.12 to 3.32) | 10.4% lower |
+| Forward [8, 64] | 5.75 (5.72 to 5.80) | 6.48 (6.40 to 6.54) | 11.2% lower |
+| Forward [8, 128] | 13.12 (12.84 to 13.31) | 15.34 (15.15 to 15.59) | 14.5% lower |
+| Forward [8, 256] | 37.69 (36.63 to 38.87) | 45.05 (44.24 to 46.59) | 16.4% lower |
+| Forward [8, 512] | 151.05 (147.13 to 154.03) | 158.48 (156.42 to 161.76) | 4.7% lower |
+| Training step [8, 128] | 42.15 (40.80 to 43.25) | 43.94 (43.39 to 45.05) | 4.1% lower |
+| Generate 64 tokens, no KV cache | 1,151.84 (1,132.74 to 1,160.49) | 1,348.92 (1,338.98 to 1,370.40) | 14.6% lower |
+
+- With its KV cache, this library generates the same 64 tokens in 63.2 ms, about 18 times faster than without it.
+
+- The cause of the differences was not profiled, and results on a multi-core CPU or a GPU may differ.
+
+### This Library vs a Hand-Written PyTorch Decoder (With KV Cache)
+
+Report dated 1 January 2027. The PyTorch model is built from low-level components with its own KV cache.
+
+| Item | PyTorch (Python) | LibTorch (C++) |
+|---|---|---|
+| Framework version | 2.13.0+cpu | 2.12.0 |
+| CUDA available | No | Yes |
+| Parameters | 653,544 | 653,800 |
+| Device for the CPU results | CPU | CPU |
+| Batch size / sequence length | 8 / 128 | 8 / 128 |
+| Warmup / measured iterations | 10 / 50 for most runs, 20 / 100 in one additional forward run | 10 / 50 |
+
+Workload: vocabulary 1,000, dimension 128, 4 heads, 2 blocks, feed-forward 512, dropout 0.
+
+<p align="center">
+<img src="docs/reported_forward_training.png">
+</p>
+
+**Forward pass**, one [8, 128] batch (1,024 tokens):
+
+| Implementation / run | Mean (ms) | Median (ms) |
+|---|---|---|
+| LibTorch C++ | 2.797 | 2.703 |
+| PyTorch, run 1 | 2.733 | 2.651 |
+| PyTorch, run 2 (SDPA) | 2.401 | 2.304 |
+| PyTorch, run 3 | 2.629 | 2.615 |
+| PyTorch, mean of three runs | 2.588 | not reported |
+
+PyTorch's mean latency is about 7.5% lower. The three-run mean is used rather than the best single run.
+
+**Training step** (forward, loss, backward, optimizer), [8, 128]:
+
+| Implementation | Mean (ms) | Median (ms) | Throughput (tokens/s) |
+|---|---|---|---|
+| PyTorch | 11.451 | 11.387 | 89,421 |
+| LibTorch C++ | 12.886 | 12.911 | 79,466 |
+
+PyTorch's step is about 11.1% faster by mean latency (about 12.5% more throughput).
+
+<p align="center">
+<img src="docs/reported_decode.png">
+</p>
+
+
+**KV-cache decoding**, batch 8, prompt 128, 64 new tokens:
+
+| Implementation | Mean (ms) | Median (ms) | Prompt + new tokens/s | New tokens/s |
+|---|---|---|---|---|
+| LibTorch C++ | 30.141 | 30.493 | 50,961 | 16,987 |
+| PyTorch | 32.029 | 30.184 | 47,956 | 15,986 |
+
+C++ is 5.9% lower by mean, while PyTorch is 0.309 ms (about 1.0%) lower by median, so treat this as a tie. Both tokens/s figures use the total time, which includes processing the prompt.
+
+<p align="center">
+<img src="docs/reported_attention.png">
+</p>
+
+
+**Attention paths**, forward pass:
+
+| Implementation / path | Mean (ms) | Median (ms) |
+|---|---|---|
+| LibTorch C++ | 2.797 | 2.703 |
+| PyTorch, manual attention | 3.166 | 3.188 |
+| PyTorch, SDPA (run 2) | 2.401 | 2.304 |
+
+The C++ model is faster than the manual-attention PyTorch run and slower than the SDPA run. The models are not fully matched, so neither is a definitive result.
+
+**Built-in `generate()` (C++ only):** mean 39.101 ms, median 36.524 ms for a 128-token prompt and 64 new tokens. The report says this path ran on `cuda:0`, so do not compare it with the CPU figures. There is no Python equivalent.
+
+**CUDA:** no comparison is available, because the Python installation was CPU-only.
+
+**Limitations of this set:**
+
+- Parameter counts differ by 256, the size of one LayerNorm at dimension 128. The likely cause is the final LayerNorm, but this should be confirmed by comparing parameter names.
+- The architectures differ: this library uses pre-LayerNorm and separate Q/K/V projections, the Python model used post-LayerNorm and a fused QKV projection.
+- Framework versions differ (2.12.0 and 2.13.0+cpu).
+- SDPA may use optimized kernels, so manual attention is reported separately.
+- One Python forward run used 20 / 100 iterations and is not part of the three-run mean.
+- Inference mode and per-iteration work should be matched more strictly.
+
+**Conclusion of the report:** on CPU, PyTorch leads in forward inference and training, cached decoding is close, and CUDA performance is undetermined. The custom C++ decoder is competitive for this small model. A firm claim needs matching architecture, parameter count, attention path, framework version and benchmark rules, with more iterations and reported variability.
+
+### Running the Benchmarks
+
+`benchmarks/bench_custom.cpp` times this library and writes the weights. `benchmarks/bench_builtin.py` loads them into PyTorch's built-in layers, checks that the outputs match, and runs the same workloads.
+
+```powershell
+cmake -S . -B build -DCMAKE_PREFIX_PATH=D:/Library/libtorch -DTRANSFORMER_DECODER_BUILD_BENCHMARKS=ON
+cmake --build build --config Release
+pip install torch matplotlib        # use the same version as your LibTorch
+
+cd build\Release
+.\bench_custom.exe cpu custom_1.csv weights.pt
+python ..\..\benchmarks\bench_builtin.py cpu builtin_1.csv weights.pt
+python ..\..\benchmarks\make_charts.py . charts "describe your machine"
+```
+
+Replace `cpu` with `cuda` in both commands for a GPU run. This needs a CUDA build of PyTorch as well. Both programs use one CPU thread; change `set_num_threads` in both to compare with more. Repeat with `_2`, `_3` file names for more rounds.
 
 ---
 
@@ -819,157 +969,6 @@ For real data, replace the tokenizer and use the training loop from section 6.
 | `torch::save(model, file)` / `torch::load(model, file, device)` | Write / read weights |
 
 The building blocks (`Embedding`, `Attention`, `Decoder`, `FeedForwardNeuralNetwork`, `Heads` and `PositionalEncoder::EncodePosition`) have their own headers if you want to assemble a different model.
-
----
-
-## Performance
-
-There are two sets of measurements, taken on **different machines** against **different PyTorch models**. Compare numbers within a set, never across sets.
-
-PyTorch's Python API runs the same C++ kernels as LibTorch, so a well-matched comparison mostly shows which operations each model performs and what each call costs on top of them.
-
-*lower = better performance*
-
-| Compared against | Forward pass | Training step | Generation |
-|---|---|---|---|
-| PyTorch built-in transformer layers, no KV cache | This library 5% to 16% lower latency | This library 4% lower | This library 15% lower |
-| Hand-written PyTorch decoder with KV cache | PyTorch 7.5% lower | PyTorch 11% lower | C++ 5.9% lower by mean, tied by median |
-
-### This Library vs PyTorch's Built-in Transformer (No KV Cache)
-
-The PyTorch model is `nn.TransformerEncoder` with `norm_first=True`, GELU and a causal mask, which is PyTorch's built-in form of a decoder-only model. `nn.TransformerDecoder` adds cross-attention, so it would be a different architecture.
-
-Setup:
-
-- Linux, 1 CPU core, no GPU. LibTorch and PyTorch 2.16.0, loading the same `libtorch_cpu` binary.
-- Same weights in both models: 653,800 parameters each. With the same input, logits differ by at most 8.3e-07 and 16 greedy tokens are identical.
-- Vocabulary 1,000, dimension 128, 4 heads, 2 blocks, feed-forward 512, batch 8, dropout 0, 1 thread.
-- Three rounds, alternating which implementation ran first. 90 samples per forward and training figure, 30 per generation figure.
-
-<p align="center">
-
-<img src="docs/builtin_comparison.png">
-<img src="docs/builtin_scaling.png">
-
-</p>
-
-
-Median latency in ms, with the interquartile range in brackets:
-
-| Workload | This library (C++) | PyTorch built-in | This library's latency |
-|---|---|---|---|
-| Forward [8, 32] | 2.85 (2.82 to 2.88) | 3.19 (3.12 to 3.32) | 10.4% lower |
-| Forward [8, 64] | 5.75 (5.72 to 5.80) | 6.48 (6.40 to 6.54) | 11.2% lower |
-| Forward [8, 128] | 13.12 (12.84 to 13.31) | 15.34 (15.15 to 15.59) | 14.5% lower |
-| Forward [8, 256] | 37.69 (36.63 to 38.87) | 45.05 (44.24 to 46.59) | 16.4% lower |
-| Forward [8, 512] | 151.05 (147.13 to 154.03) | 158.48 (156.42 to 161.76) | 4.7% lower |
-| Training step [8, 128] | 42.15 (40.80 to 43.25) | 43.94 (43.39 to 45.05) | 4.1% lower |
-| Generate 64 tokens, no KV cache | 1,151.84 (1,132.74 to 1,160.49) | 1,348.92 (1,338.98 to 1,370.40) | 14.6% lower |
-
-- With its KV cache, this library generates the same 64 tokens in 63.2 ms, about 18 times faster than without it.
-
-- The cause of the differences was not profiled, and results on a multi-core CPU or a GPU may differ.
-
-### This Library vs a Hand-Written PyTorch Decoder (With KV Cache)
-
-Report dated 1 January 2027. The PyTorch model is built from low-level components with its own KV cache.
-
-| Item | PyTorch (Python) | LibTorch (C++) |
-|---|---|---|
-| Framework version | 2.13.0+cpu | 2.12.0 |
-| CUDA available | No | Yes |
-| Parameters | 653,544 | 653,800 |
-| Device for the CPU results | CPU | CPU |
-| Batch size / sequence length | 8 / 128 | 8 / 128 |
-| Warmup / measured iterations | 10 / 50 for most runs, 20 / 100 in one additional forward run | 10 / 50 |
-
-Workload: vocabulary 1,000, dimension 128, 4 heads, 2 blocks, feed-forward 512, dropout 0.
-
-<p align="center">
-<img src="docs/reported_forward_training.png">
-</p>
-
-**Forward pass**, one [8, 128] batch (1,024 tokens):
-
-| Implementation / run | Mean (ms) | Median (ms) |
-|---|---|---|
-| LibTorch C++ | 2.797 | 2.703 |
-| PyTorch, run 1 | 2.733 | 2.651 |
-| PyTorch, run 2 (SDPA) | 2.401 | 2.304 |
-| PyTorch, run 3 | 2.629 | 2.615 |
-| PyTorch, mean of three runs | 2.588 | not reported |
-
-PyTorch's mean latency is about 7.5% lower. The three-run mean is used rather than the best single run.
-
-**Training step** (forward, loss, backward, optimizer), [8, 128]:
-
-| Implementation | Mean (ms) | Median (ms) | Throughput (tokens/s) |
-|---|---|---|---|
-| PyTorch | 11.451 | 11.387 | 89,421 |
-| LibTorch C++ | 12.886 | 12.911 | 79,466 |
-
-PyTorch's step is about 11.1% faster by mean latency (about 12.5% more throughput).
-
-<p align="center">
-<img src="docs/reported_decode.png">
-</p>
-
-
-**KV-cache decoding**, batch 8, prompt 128, 64 new tokens:
-
-| Implementation | Mean (ms) | Median (ms) | Prompt + new tokens/s | New tokens/s |
-|---|---|---|---|---|
-| LibTorch C++ | 30.141 | 30.493 | 50,961 | 16,987 |
-| PyTorch | 32.029 | 30.184 | 47,956 | 15,986 |
-
-C++ is 5.9% lower by mean, while PyTorch is 0.309 ms (about 1.0%) lower by median, so treat this as a tie. Both tokens/s figures use the total time, which includes processing the prompt.
-
-<p align="center">
-<img src="docs/reported_attention.png">
-</p>
-
-
-**Attention paths**, forward pass:
-
-| Implementation / path | Mean (ms) | Median (ms) |
-|---|---|---|
-| LibTorch C++ | 2.797 | 2.703 |
-| PyTorch, manual attention | 3.166 | 3.188 |
-| PyTorch, SDPA (run 2) | 2.401 | 2.304 |
-
-The C++ model is faster than the manual-attention PyTorch run and slower than the SDPA run. The models are not fully matched, so neither is a definitive result.
-
-**Built-in `generate()` (C++ only):** mean 39.101 ms, median 36.524 ms for a 128-token prompt and 64 new tokens. The report says this path ran on `cuda:0`, so do not compare it with the CPU figures. There is no Python equivalent.
-
-**CUDA:** no comparison is available, because the Python installation was CPU-only.
-
-**Limitations of this set:**
-
-- Parameter counts differ by 256, the size of one LayerNorm at dimension 128. The likely cause is the final LayerNorm, but this should be confirmed by comparing parameter names.
-- The architectures differ: this library uses pre-LayerNorm and separate Q/K/V projections, the Python model used post-LayerNorm and a fused QKV projection.
-- Framework versions differ (2.12.0 and 2.13.0+cpu).
-- SDPA may use optimized kernels, so manual attention is reported separately.
-- One Python forward run used 20 / 100 iterations and is not part of the three-run mean.
-- Inference mode and per-iteration work should be matched more strictly.
-
-**Conclusion of the report:** on CPU, PyTorch leads in forward inference and training, cached decoding is close, and CUDA performance is undetermined. The custom C++ decoder is competitive for this small model. A firm claim needs matching architecture, parameter count, attention path, framework version and benchmark rules, with more iterations and reported variability.
-
-### Running the Benchmarks
-
-`benchmarks/bench_custom.cpp` times this library and writes the weights. `benchmarks/bench_builtin.py` loads them into PyTorch's built-in layers, checks that the outputs match, and runs the same workloads.
-
-```powershell
-cmake -S . -B build -DCMAKE_PREFIX_PATH=D:/Library/libtorch -DTRANSFORMER_DECODER_BUILD_BENCHMARKS=ON
-cmake --build build --config Release
-pip install torch matplotlib        # use the same version as your LibTorch
-
-cd build\Release
-.\bench_custom.exe cpu custom_1.csv weights.pt
-python ..\..\benchmarks\bench_builtin.py cpu builtin_1.csv weights.pt
-python ..\..\benchmarks\make_charts.py . charts "describe your machine"
-```
-
-Replace `cpu` with `cuda` in both commands for a GPU run. This needs a CUDA build of PyTorch as well. Both programs use one CPU thread; change `set_num_threads` in both to compare with more. Repeat with `_2`, `_3` file names for more rounds.
 
 ---
 
